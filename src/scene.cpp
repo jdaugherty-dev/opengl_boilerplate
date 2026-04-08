@@ -15,6 +15,35 @@
 #include <cmath>
 #include <thread>
 
+// small_gicp — scan-to-scan registration
+// registration_helper.hpp provides the high-level align() function that
+// handles downsampling, KD-tree construction, and GICP internally.
+#include <small_gicp/registration/registration_helper.hpp>
+
+// ── Scan registration helpers ─────────────────────────────────────────────────
+
+// Convert a vector of GLM vec3s to Eigen Vector3d — the format small_gicp expects.
+static std::vector<Eigen::Vector3d> toEigenPts(const std::vector<glm::vec3>& pts)
+{
+    std::vector<Eigen::Vector3d> out;
+    out.reserve(pts.size());
+    for (const auto& p : pts)
+        out.emplace_back((double)p.x, (double)p.y, (double)p.z);
+    return out;
+}
+
+// Convert Eigen::Isometry3d (small_gicp result) to glm::mat4 (what we need for GPU).
+// Eigen matrices are row-major; GLM is column-major, so indices are transposed.
+static glm::mat4 isoToGLM(const Eigen::Isometry3d& iso)
+{
+    Eigen::Matrix4f m = iso.matrix().cast<float>();
+    glm::mat4 result;
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+            result[c][r] = m(r, c);
+    return result;
+}
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -439,6 +468,65 @@ void Scene::update(float dt, GLFWwindow* window)
 
     if (lidar_->pollNewFrame())
         updateLidarPoints();
+
+    updateScanRegistration();
+}
+
+// ── Scan-to-scan registration ─────────────────────────────────────────────────
+
+void Scene::updateScanRegistration()
+{
+    auto revolutions = lidar_->drainRevolutions();
+    for (auto& rev : revolutions)
+    {
+        if (rev.empty()) continue;
+
+        if (!prevRevolution_.empty())
+        {
+            // GICP: align current revolution onto the previous one.
+            //
+            // downsampling_resolution (0.05 m = 5 cm):
+            //   Voxel grid cell size for downsampling before building the KD-tree.
+            //   Smaller = more detail but slower.  5 cm is good for indoor scans.
+            //
+            // max_correspondence_distance (0.5 m = 50 cm):
+            //   Point pairs farther than this are treated as outliers and ignored.
+            //   Keeps noise or mismatched surfaces from corrupting the fit.
+            //
+            // num_threads (1):
+            //   Avoids pulling in OpenMP/TBB.  Increase if you add those deps.
+            small_gicp::RegistrationSetting setting;
+            setting.type                       = small_gicp::RegistrationSetting::GICP;
+            setting.downsampling_resolution    = 0.05;
+            setting.max_correspondence_distance = 0.5;
+            setting.num_threads                = 1;
+
+            auto target = toEigenPts(prevRevolution_);
+            auto source = toEigenPts(rev);
+
+            auto result = small_gicp::align(
+                target, source, Eigen::Isometry3d::Identity(), setting);
+
+            if (result.converged)
+            {
+                // Compose the per-revolution delta onto the cumulative transform.
+                // This is the total correction applied to all future incoming points.
+                glm::mat4 delta    = isoToGLM(result.T_target_source);
+                cumulativeCorrection_ = delta * cumulativeCorrection_;
+                lidar_->setScanCorrection(cumulativeCorrection_);
+
+                printf("GICP converged  error=%.4f  inliers=%zu\n",
+                       result.error, result.num_inliers);
+            }
+            else
+            {
+                printf("GICP did not converge — skipping correction this revolution\n");
+            }
+        }
+
+        // Store the current revolution as the reference for the next alignment.
+        prevRevolution_ = std::move(rev);
+    }
 }
 
 // ── LiDAR point cloud ─────────────────────────────────────────────────────────

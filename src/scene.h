@@ -100,6 +100,13 @@ private:
     // LiDAR
     std::unique_ptr<LidarSystem> lidar_;
     void updateLidarPoints();
+
+    // Scan-to-scan registration (GICP via small_gicp)
+    // prevRevolution_ is the last aligned scan used as the GICP target.
+    // cumulativeCorrection_ is the total drift correction applied to all points.
+    std::vector<glm::vec3> prevRevolution_;
+    glm::mat4              cumulativeCorrection_ = glm::mat4(1.f);
+    void updateScanRegistration();
 	
     // Ability system
     std::vector<std::unique_ptr<AbilityBase>> abilities_;

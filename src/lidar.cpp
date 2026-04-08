@@ -76,6 +76,22 @@ bool LidarSystem::pollNewFrame()
     return newFrameFlag_.exchange(false);
 }
 
+std::vector<LidarSystem::Revolution> LidarSystem::drainRevolutions()
+{
+    std::lock_guard<std::mutex> lk(revMutex_);
+    std::vector<Revolution> result(
+        std::make_move_iterator(revolutions_.begin()),
+        std::make_move_iterator(revolutions_.end()));
+    revolutions_.clear();
+    return result;
+}
+
+void LidarSystem::setScanCorrection(const glm::mat4& T)
+{
+    std::lock_guard<std::mutex> lk(scanCorrectionMutex_);
+    scanCorrection_ = T;
+}
+
 std::vector<LidarSystem::Frame> LidarSystem::drainFrames()
 {
     std::lock_guard<std::mutex> lk(framesMutex_);
@@ -179,6 +195,16 @@ static const glm::quat lidar_link_quat =
 //   12 blocks × 103 bytes: [0xFF 0xEE][azimuth LE 2B][motor_angle LE 3B][32 channels × 3B]
 //   Footer at byte 1236:   [timestamp LE 4B][return_mode 1B][model_id 1B]
 
+void LidarSystem::commitRevolution()
+{
+    if (revPending_.empty()) return;
+    std::lock_guard<std::mutex> lk(revMutex_);
+    revolutions_.push_back(std::move(revPending_));
+    if ((int)revolutions_.size() > 5)
+        revolutions_.pop_front();
+    revPending_.clear();
+}
+
 void LidarSystem::receivePacket(const uint8_t* data, size_t /*len*/)
 {
     // Footer timestamp (µs since top of hour)
@@ -188,6 +214,13 @@ void LidarSystem::receivePacket(const uint8_t* data, size_t /*len*/)
                 | static_cast<uint32_t>(data[1239]) << 24;
     latestTimestamp_ = ts;
 
+    // Snapshot the scan correction once per packet (one lock instead of one per point)
+    glm::mat4 correction;
+    {
+        std::lock_guard<std::mutex> lk(scanCorrectionMutex_);
+        correction = scanCorrection_;
+    }
+
     for (int b = 0; b < 12; ++b)
     {
         const uint8_t* block = data + b * 103;
@@ -196,6 +229,12 @@ void LidarSystem::receivePacket(const uint8_t* data, size_t /*len*/)
         uint16_t az_raw        = static_cast<uint16_t>(block[2] | (block[3] << 8));
         float    azimuth_block = static_cast<float>(az_raw);
         float    az_rad        = (az_raw / 100.f) * static_cast<float>(M_PI) / 180.f;
+
+        // Revolution boundary: the VLP-16 azimuth counts 0→35999 centidegrees per spin.
+        // When it wraps back toward 0, one full revolution is complete.
+        // We package those points as a Revolution for the GICP aligner in scene.cpp.
+        if (lastAzimuth_ > 18000.f && azimuth_block < lastAzimuth_)
+            commitRevolution();
 
 		uint32_t raw = 0;
 		raw = (uint32_t)(block[4]);
@@ -240,7 +279,11 @@ void LidarSystem::receivePacket(const uint8_t* data, size_t /*len*/)
 			glm::vec3 point_base = R*point_lidar;
 			point_base.z += 10.f;
 
-            pending_.push_back(point_base);
+            // Apply cumulative GICP correction (identity until scene.cpp updates it)
+            glm::vec3 corrected_pt = glm::vec3(correction * glm::vec4(point_base, 1.f));
+
+            pending_.push_back(corrected_pt);
+            revPending_.push_back(corrected_pt);  // also accumulate for GICP
         }
 
         lastAzimuth_ = azimuth_block;

@@ -44,6 +44,18 @@ add_subdirectory(external/dartt-protocol)
 # Eigen (header-only linear algebra)
 add_subdirectory(external/eigen)
 
+# small_gicp — scan-to-scan point cloud registration (GICP/ICP)
+# Only needs Eigen, which we already have.  Disable optional parallelism
+# so we don't pull in TBB or OpenMP as extra dependencies.
+include(FetchContent)
+FetchContent_Declare(small_gicp
+    GIT_REPOSITORY https://github.com/koide3/small_gicp.git
+    GIT_TAG        v1.0.0
+)
+set(BUILD_WITH_TBB    OFF CACHE BOOL "" FORCE)
+set(BUILD_WITH_OPENMP OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(small_gicp)
+
 # velodyne_decoder — optional, not used by the app (inline VLP-16 decoder in lidar.cpp)
 # Enable with -DBUILD_VELODYNE_DECODER=ON if you want to use the library later.
 option(BUILD_VELODYNE_DECODER "Build the velodyne_decoder submodule" OFF)
@@ -110,6 +122,8 @@ endif()
 target_link_libraries(${APP_TARGET}
     glad OpenGL::GL glfw glm::glm imgui assimp
     cobs PPP dartt_protocol dartt_checksum
+    Eigen3::Eigen
+    small_gicp::small_gicp
     -Wl,--start-group
         LinearMath Bullet3Common BulletInverseDynamics
         BulletCollision BulletDynamics
