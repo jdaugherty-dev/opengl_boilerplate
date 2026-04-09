@@ -279,11 +279,12 @@ void LidarSystem::receivePacket(const uint8_t* data, size_t /*len*/)
 			glm::vec3 point_base = R*point_lidar;
 			point_base.z += 10.f;
 
-            // Apply cumulative GICP correction (identity until scene.cpp updates it)
-            glm::vec3 corrected_pt = glm::vec3(correction * glm::vec4(point_base, 1.f));
-
-            pending_.push_back(corrected_pt);
-            revPending_.push_back(corrected_pt);  // also accumulate for GICP
+            // Display gets corrected points (correction is identity until first GICP)
+            glm::vec3 display_pt = glm::vec3(correction * glm::vec4(point_base, 1.f));
+            pending_.push_back(display_pt);
+            // GICP gets raw uncorrected points — scene.cpp aligns these to the
+            // corrected local map from scratch each revolution, so errors never compound.
+            revPending_.push_back(point_base);
         }
 
         lastAzimuth_ = azimuth_block;

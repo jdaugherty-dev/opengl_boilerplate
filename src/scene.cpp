@@ -481,27 +481,22 @@ void Scene::updateScanRegistration()
     {
         if (rev.empty()) continue;
 
-        if (!prevRevolution_.empty())
+        if (!localMap_.empty())
         {
-            // GICP: align current revolution onto the previous one.
-            //
-            // downsampling_resolution (0.05 m = 5 cm):
-            //   Voxel grid cell size for downsampling before building the KD-tree.
-            //   Smaller = more detail but slower.  5 cm is good for indoor scans.
-            //
-            // max_correspondence_distance (0.5 m = 50 cm):
-            //   Point pairs farther than this are treated as outliers and ignored.
-            //   Keeps noise or mismatched surfaces from corrupting the fit.
-            //
-            // num_threads (1):
-            //   Avoids pulling in OpenMP/TBB.  Increase if you add those deps.
+            // Align this raw revolution against the corrected local map.
+            // The result is an ABSOLUTE transform (raw → local map frame),
+            // not a delta composed onto a running accumulator.  This means
+            // a bad result on one revolution can't poison future ones.
             small_gicp::RegistrationSetting setting;
-            setting.type                       = small_gicp::RegistrationSetting::GICP;
-            setting.downsampling_resolution    = 0.05;
-            setting.max_correspondence_distance = 0.5;
-            setting.num_threads                = 1;
+            setting.type                        = small_gicp::RegistrationSetting::GICP;
+            setting.downsampling_resolution     = 0.01;   // 1 cm voxels — fine detail for flat surfaces
+            setting.max_correspondence_distance = 0.05;   // 5 cm — very tight, errors are mm-scale
+            setting.num_threads                 = 1;
+            setting.max_iterations              = 50;     // more iterations to converge fully
+            setting.rotation_eps                = 0.01 * M_PI / 180.0;  // 0.01° convergence
+            setting.translation_eps             = 1e-4;   // 0.1 mm convergence
 
-            auto target = toEigenPts(prevRevolution_);
+            auto target = toEigenPts(localMap_);
             auto source = toEigenPts(rev);
 
             auto result = small_gicp::align(
@@ -509,23 +504,55 @@ void Scene::updateScanRegistration()
 
             if (result.converged)
             {
-                // Compose the per-revolution delta onto the cumulative transform.
-                // This is the total correction applied to all future incoming points.
-                glm::mat4 delta    = isoToGLM(result.T_target_source);
-                cumulativeCorrection_ = delta * cumulativeCorrection_;
-                lidar_->setScanCorrection(cumulativeCorrection_);
+                glm::mat4 T = isoToGLM(result.T_target_source);
 
-                printf("GICP converged  error=%.4f  inliers=%zu\n",
-                       result.error, result.num_inliers);
+                // Sanity check: the motor only moved ~0.6° between revolutions,
+                // so real corrections should be small.  Reject anything that
+                // moves points more than 5 cm or rotates more than 2°.
+                glm::vec3 translation(T[3][0], T[3][1], T[3][2]);
+                float transMag = glm::length(translation);
+
+                // Rotation angle from the trace of the 3×3 block:
+                // angle = acos((trace(R) - 1) / 2)
+                float trace = T[0][0] + T[1][1] + T[2][2];
+                float rotAngle = acosf(glm::clamp((trace - 1.f) / 2.f, -1.f, 1.f));
+                float rotDeg   = rotAngle * 180.f / (float)M_PI;
+
+                if (transMag < 0.05f && rotDeg < 2.0f)
+                {
+                    // Correct this revolution's points for the local map
+                    for (auto& pt : rev)
+                        pt = glm::vec3(T * glm::vec4(pt, 1.f));
+
+                    lidar_->setScanCorrection(T);
+
+                    printf("GICP OK  err=%.4f  inliers=%zu  iter=%zu  t=%.4fm  r=%.3fdeg\n",
+                           result.error, result.num_inliers, result.iterations,
+                           transMag, rotDeg);
+                }
+                else
+                {
+                    printf("GICP REJECTED  t=%.3fm  r=%.2fdeg (too large)\n",
+                           transMag, rotDeg);
+                }
             }
             else
             {
-                printf("GICP did not converge — skipping correction this revolution\n");
+                printf("GICP did not converge\n");
             }
         }
 
-        // Store the current revolution as the reference for the next alignment.
-        prevRevolution_ = std::move(rev);
+        // Add the (now corrected) revolution to the local map
+        localMapRevSizes_.push_back((int)rev.size());
+        localMap_.insert(localMap_.end(), rev.begin(), rev.end());
+
+        // Trim oldest revolutions to keep the map at N revolutions
+        while ((int)localMapRevSizes_.size() > LOCAL_MAP_MAX_REVS)
+        {
+            int oldest = localMapRevSizes_.front();
+            localMapRevSizes_.pop_front();
+            localMap_.erase(localMap_.begin(), localMap_.begin() + oldest);
+        }
     }
 }
 
@@ -688,8 +715,8 @@ void Scene::draw(int width, int height)
         pointCloudShader_->use();
         pointCloudShader_->setMat4("view",       view);
         pointCloudShader_->setMat4("projection", proj);
-        pointCloudShader_->setFloat("pointSize", 2.f);
-        pointCloudShader_->setFloat("maxDist",   30.f);
+        pointCloudShader_->setFloat("pointSize", pointSize_);
+        pointCloudShader_->setFloat("maxDist",   pointMaxDist_);
         glBindVertexArray(pointCloudVAO_);
         glDrawArrays(GL_POINTS, 0, gpuTotalPts_);
         glBindVertexArray(0);

@@ -45,16 +45,18 @@ add_subdirectory(external/dartt-protocol)
 add_subdirectory(external/eigen)
 
 # small_gicp — scan-to-scan point cloud registration (GICP/ICP)
-# Only needs Eigen, which we already have.  Disable optional parallelism
-# so we don't pull in TBB or OpenMP as extra dependencies.
-include(FetchContent)
-FetchContent_Declare(small_gicp
-    GIT_REPOSITORY https://github.com/koide3/small_gicp.git
-    GIT_TAG        v1.0.0
-)
+# small_gicp calls find_package(Eigen3 CONFIG) internally.  Point it at our
+# shim cmake/Eigen3Config.cmake which sets Eigen3_FOUND=TRUE so small_gicp
+# skips its fallback that would duplicate the Eigen3::Eigen target already
+# created above by add_subdirectory(external/eigen).
+set(Eigen3_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cmake" CACHE PATH "" FORCE)
 set(BUILD_WITH_TBB    OFF CACHE BOOL "" FORCE)
 set(BUILD_WITH_OPENMP OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(small_gicp)
+# Suppress install() rules inside small_gicp — its export set references our
+# in-tree eigen target which isn't installable.  We only need the build target.
+set(CMAKE_SKIP_INSTALL_RULES TRUE)
+add_subdirectory(external/small_gicp)
+set(CMAKE_SKIP_INSTALL_RULES FALSE)
 
 # velodyne_decoder — optional, not used by the app (inline VLP-16 decoder in lidar.cpp)
 # Enable with -DBUILD_VELODYNE_DECODER=ON if you want to use the library later.
@@ -123,7 +125,7 @@ target_link_libraries(${APP_TARGET}
     glad OpenGL::GL glfw glm::glm imgui assimp
     cobs PPP dartt_protocol dartt_checksum
     Eigen3::Eigen
-    small_gicp::small_gicp
+    small_gicp
     -Wl,--start-group
         LinearMath Bullet3Common BulletInverseDynamics
         BulletCollision BulletDynamics

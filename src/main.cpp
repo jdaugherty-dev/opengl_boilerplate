@@ -342,6 +342,10 @@ int main()
             ImGui::Text("In use: %d / %d", scene.gpuPointCount(), scene.gpuPointMax());
         }
 
+        ImGui::Separator();
+        ImGui::SliderFloat("Point Size", &scene.pointSize(), 0.5f, 10.f);
+        ImGui::SliderFloat("Color Range", &scene.pointMaxDist(), 1.f, 100.f);
+
         ImGui::End();
 
         // Foreground HUD overlays (drawn over everything, outside any window)

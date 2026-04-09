@@ -45,6 +45,10 @@ public:
     int  gpuPointCount()  const { return gpuTotalPts_; }
     int  gpuPointMax()    const { return maxGpuPoints; }
 
+    // Point cloud appearance (exposed for ImGui)
+    float& pointSize()    { return pointSize_; }
+    float& pointMaxDist() { return pointMaxDist_; }
+
     // Thread-safe camera position read
     glm::vec3 getCameraPosition();
 
@@ -92,6 +96,10 @@ private:
     // Collision boxes
     std::vector<CollisionBox> lightBoxes_;      // kinematic, one per light
     std::vector<CollisionBox> chamberWalls_;    // 6 static slabs
+    // Point cloud appearance
+    float pointSize_    = 2.f;
+    float pointMaxDist_ = 30.f;
+
     // GPU ring buffer — private state, size controlled via resizePointCloud()
     int maxGpuPoints  = 5'000'000;
     int gpuWriteHead_ = 0;
@@ -102,10 +110,12 @@ private:
     void updateLidarPoints();
 
     // Scan-to-scan registration (GICP via small_gicp)
-    // prevRevolution_ is the last aligned scan used as the GICP target.
-    // cumulativeCorrection_ is the total drift correction applied to all points.
-    std::vector<glm::vec3> prevRevolution_;
-    glm::mat4              cumulativeCorrection_ = glm::mat4(1.f);
+    // localMap_ holds corrected points from the last N VLP-16 revolutions.
+    // Each new revolution is aligned against this dense reference from scratch
+    // (not composed cumulatively), so errors don't compound.
+    std::vector<glm::vec3> localMap_;
+    std::deque<int>        localMapRevSizes_;   // size of each revolution in localMap_
+    static constexpr int   LOCAL_MAP_MAX_REVS = 30;
     void updateScanRegistration();
 	
     // Ability system
