@@ -42,21 +42,31 @@ add_subdirectory(external/byte-stuffing)
 add_subdirectory(external/dartt-protocol)
 
 # Eigen (header-only linear algebra)
-add_subdirectory(external/eigen)
+# Create the interface target directly instead of using add_subdirectory so we
+# don't trigger Eigen's in-source-build guard or its install() rules.
+# We then write a minimal Eigen3Config.cmake into the binary directory (which
+# is git-ignored) so that small_gicp's find_package(Eigen3 CONFIG) succeeds
+# and skips its own download/target-creation fallback.
+add_library(Eigen3::Eigen INTERFACE IMPORTED GLOBAL)
+set_target_properties(Eigen3::Eigen PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/external/eigen")
+file(WRITE "${CMAKE_BINARY_DIR}/Eigen3Config.cmake"
+    "set(Eigen3_FOUND TRUE)\nset(Eigen3_VERSION \"3.4.0\")\n")
+set(Eigen3_DIR "${CMAKE_BINARY_DIR}" CACHE PATH "" FORCE)
 
 # small_gicp — scan-to-scan point cloud registration (GICP/ICP)
-# small_gicp calls find_package(Eigen3 CONFIG) internally.  Point it at our
-# shim cmake/Eigen3Config.cmake which sets Eigen3_FOUND=TRUE so small_gicp
-# skips its fallback that would duplicate the Eigen3::Eigen target already
-# created above by add_subdirectory(external/eigen).
-set(Eigen3_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cmake" CACHE PATH "" FORCE)
 set(BUILD_WITH_TBB    OFF CACHE BOOL "" FORCE)
 set(BUILD_WITH_OPENMP OFF CACHE BOOL "" FORCE)
-# Suppress install() rules inside small_gicp — its export set references our
-# in-tree eigen target which isn't installable.  We only need the build target.
 set(CMAKE_SKIP_INSTALL_RULES TRUE)
 add_subdirectory(external/small_gicp)
 set(CMAKE_SKIP_INSTALL_RULES FALSE)
+
+# MSVC doesn't support the GCC #warning directive used in small_gicp's
+# reduction_omp.hpp.  Enabling /openmp defines _OPENMP so the #ifndef branch
+# that contains the unsupported directive is never compiled.
+if(MSVC)
+    target_compile_options(small_gicp PRIVATE /openmp)
+endif()
 
 # velodyne_decoder — optional, not used by the app (inline VLP-16 decoder in lidar.cpp)
 # Enable with -DBUILD_VELODYNE_DECODER=ON if you want to use the library later.
@@ -126,12 +136,24 @@ target_link_libraries(${APP_TARGET}
     cobs PPP dartt_protocol dartt_checksum
     Eigen3::Eigen
     small_gicp
-    -Wl,--start-group
-        LinearMath Bullet3Common BulletInverseDynamics
-        BulletCollision BulletDynamics
-    -Wl,--end-group
     ${CMAKE_DL_LIBS}
 )
+
+# Bullet3 libraries have circular dependencies; the linker group resolves them.
+# --start-group/--end-group is a GNU ld feature; MSVC handles this automatically.
+if(NOT WIN32)
+    target_link_libraries(${APP_TARGET}
+        -Wl,--start-group
+            LinearMath Bullet3Common BulletInverseDynamics
+            BulletCollision BulletDynamics
+        -Wl,--end-group
+    )
+else()
+    target_link_libraries(${APP_TARGET}
+        LinearMath Bullet3Common BulletInverseDynamics
+        BulletCollision BulletDynamics
+    )
+endif()
 
 target_include_directories(${APP_TARGET} PRIVATE
     src/
