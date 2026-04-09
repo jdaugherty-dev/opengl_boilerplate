@@ -67,7 +67,7 @@ Scene::Scene()
     camera_ = std::make_unique<Camera>(dynamicsWorld_);
     lidar_  = std::make_unique<LidarSystem>();
 
-    buildChamber();
+    // buildChamber();  // removed — clean space for LiDAR scan view
     // buildPillars();
 
     // Create deferred rendering shaders
@@ -668,7 +668,7 @@ void Scene::draw(int width, int height)
     // ── Pass 2: Lighting → default FBO ───────────────────────────────────────
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, width, height);
-    glClearColor(0.08f, 0.08f, 0.12f, 1.f);
+    glClearColor(bgColor_.r, bgColor_.g, bgColor_.b, 1.f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glDisable(GL_DEPTH_TEST);
 
@@ -717,6 +717,7 @@ void Scene::draw(int width, int height)
         pointCloudShader_->setMat4("projection", proj);
         pointCloudShader_->setFloat("pointSize", pointSize_);
         pointCloudShader_->setFloat("maxDist",   pointMaxDist_);
+        pointCloudShader_->setVec3("origin",     camPos_);
         glBindVertexArray(pointCloudVAO_);
         glDrawArrays(GL_POINTS, 0, gpuTotalPts_);
         glBindVertexArray(0);

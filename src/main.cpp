@@ -174,22 +174,6 @@ int main()
     g_scene = &scene;
     scene.loadCameraFromFile("camera.position");
 
-    // Add some default lights: { position, intensity, color, radius }
-	const int n_circlelights = 50;
-	for(int i = 0; i < n_circlelights; i++)
-	{
-		float fi = (float)i;
-		float xl = cos(fi*2*M_PI/(float)n_circlelights)*5;
-		float yl = sin(fi*2*M_PI/(float)n_circlelights)*5;
-		scene.addLight({ {xl, yl, 20.f}, 1.f, {1.f, 1.f, 1.f}, 100.f });
-	}
-	for(int i = 0; i < n_circlelights; i++)
-	{
-		float fi = (float)i;
-		float xl = cos(fi*2*M_PI/(float)n_circlelights)*15;
-		float yl = sin(fi*2*M_PI/(float)n_circlelights)*15;
-		scene.addLight({ {xl, yl, 70.f}, 1.f, {1.f, 1.f, 1.f}, 100.f });
-	}
 	// scene.addPile({0,0,0});
 	// scene.addPile({10,10,0});
 	// scene.addPile({10,-10,0});
@@ -345,6 +329,7 @@ int main()
         ImGui::Separator();
         ImGui::SliderFloat("Point Size", &scene.pointSize(), 0.5f, 10.f);
         ImGui::SliderFloat("Color Range", &scene.pointMaxDist(), 1.f, 100.f);
+        ImGui::ColorEdit3("Background", scene.bgColor());
 
         ImGui::End();
 

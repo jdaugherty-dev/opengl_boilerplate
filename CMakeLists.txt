@@ -90,7 +90,7 @@ add_subdirectory(external/bullet3)
 add_library(glad STATIC src/glad.c)
 target_include_directories(glad PUBLIC src/)
 
-# Copy shaders and assets to build dir at configure time
+# Copy shaders and assets to build dir at configure time (initial seed)
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/shaders
      DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/assets
@@ -138,4 +138,15 @@ target_include_directories(${APP_TARGET} PRIVATE
     external/bullet3/src
     external/imgui
     external/imgui/backends
+)
+
+# Copy shaders and assets to the exe directory after every build
+add_custom_command(TARGET ${APP_TARGET} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+        "$<TARGET_FILE_DIR:${APP_TARGET}>/shaders"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets"
+        "$<TARGET_FILE_DIR:${APP_TARGET}>/assets"
+    COMMENT "Syncing shaders and assets to build dir"
 )

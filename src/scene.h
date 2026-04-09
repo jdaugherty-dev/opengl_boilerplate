@@ -48,6 +48,7 @@ public:
     // Point cloud appearance (exposed for ImGui)
     float& pointSize()    { return pointSize_; }
     float& pointMaxDist() { return pointMaxDist_; }
+    float* bgColor()      { return &bgColor_.x; }  // float[3] for ImGui
 
     // Thread-safe camera position read
     glm::vec3 getCameraPosition();
@@ -99,6 +100,7 @@ private:
     // Point cloud appearance
     float pointSize_    = 2.f;
     float pointMaxDist_ = 30.f;
+    glm::vec3 bgColor_  = {0.08f, 0.08f, 0.12f};
 
     // GPU ring buffer — private state, size controlled via resizePointCloud()
     int maxGpuPoints  = 5'000'000;
