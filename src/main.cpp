@@ -327,9 +327,23 @@ int main()
         }
 
         ImGui::Separator();
-        ImGui::SliderFloat("Point Size", &scene.pointSize(), 0.5f, 10.f);
-        ImGui::SliderFloat("Color Range", &scene.pointMaxDist(), 1.f, 100.f);
-        ImGui::ColorEdit3("Background", scene.bgColor());
+        ImGui::SliderFloat("Point Size",  &scene.pointSize(),    0.1f, 10.f);
+        ImGui::SliderFloat("Color Range", &scene.pointMaxDist(), 1.f,  100.f);
+        ImGui::ColorEdit3("Background",   scene.bgColor());
+
+        ImGui::Separator();
+        ImGui::Checkbox("Gaussian Splat", &scene.splatEnabled());
+        if (scene.splatEnabled()) {
+            ImGui::SliderFloat("Splat Size",       &scene.splatSize(),       1.f,   60.f);
+            ImGui::SliderFloat("Splat Sigma",      &scene.splatSigma(),      0.1f,  10.f);
+            ImGui::SliderFloat("Splat Brightness", &scene.splatBrightness(), 0.001f, 0.2f);
+            ImGui::SliderFloat("Splat Aspect",     &scene.splatAspect(),     1.f,   8.f);
+            ImGui::SliderInt  ("Splat Decimation", &scene.splatDecimate(),   1,     100);
+        ImGui::Separator();
+        ImGui::Text("Height Shading");
+        ImGui::SliderFloat("Height Min", &scene.heightMin(), -20.f, 20.f);
+        ImGui::SliderFloat("Height Max", &scene.heightMax(), -20.f, 30.f);
+        }
 
         ImGui::End();
 

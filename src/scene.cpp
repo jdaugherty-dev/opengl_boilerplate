@@ -15,34 +15,6 @@
 #include <cmath>
 #include <thread>
 
-// small_gicp — scan-to-scan registration
-// registration_helper.hpp provides the high-level align() function that
-// handles downsampling, KD-tree construction, and GICP internally.
-#include <small_gicp/registration/registration_helper.hpp>
-
-// ── Scan registration helpers ─────────────────────────────────────────────────
-
-// Convert a vector of GLM vec3s to Eigen Vector3d — the format small_gicp expects.
-static std::vector<Eigen::Vector3d> toEigenPts(const std::vector<glm::vec3>& pts)
-{
-    std::vector<Eigen::Vector3d> out;
-    out.reserve(pts.size());
-    for (const auto& p : pts)
-        out.emplace_back((double)p.x, (double)p.y, (double)p.z);
-    return out;
-}
-
-// Convert Eigen::Isometry3d (small_gicp result) to glm::mat4 (what we need for GPU).
-// Eigen matrices are row-major; GLM is column-major, so indices are transposed.
-static glm::mat4 isoToGLM(const Eigen::Isometry3d& iso)
-{
-    Eigen::Matrix4f m = iso.matrix().cast<float>();
-    glm::mat4 result;
-    for (int c = 0; c < 4; ++c)
-        for (int r = 0; r < 4; ++r)
-            result[c][r] = m(r, c);
-    return result;
-}
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -84,6 +56,8 @@ Scene::Scene()
     // Point cloud shader + VAO/VBO
     pointCloudShader_ = std::make_unique<Shader>(
         "shaders/pointcloud.vert", "shaders/pointcloud.frag");
+    splatShader_ = std::make_unique<Shader>(
+        "shaders/splat.vert", "shaders/splat.frag");
     glGenVertexArrays(1, &pointCloudVAO_);
     glGenBuffers(1, &pointCloudVBO_);
     glBindVertexArray(pointCloudVAO_);
@@ -468,93 +442,8 @@ void Scene::update(float dt, GLFWwindow* window)
 
     if (lidar_->pollNewFrame())
         updateLidarPoints();
-
-    updateScanRegistration();
 }
 
-// ── Scan-to-scan registration ─────────────────────────────────────────────────
-
-void Scene::updateScanRegistration()
-{
-    auto revolutions = lidar_->drainRevolutions();
-    for (auto& rev : revolutions)
-    {
-        if (rev.empty()) continue;
-
-        if (!localMap_.empty())
-        {
-            // Align this raw revolution against the corrected local map.
-            // The result is an ABSOLUTE transform (raw → local map frame),
-            // not a delta composed onto a running accumulator.  This means
-            // a bad result on one revolution can't poison future ones.
-            small_gicp::RegistrationSetting setting;
-            setting.type                        = small_gicp::RegistrationSetting::GICP;
-            setting.downsampling_resolution     = 0.01;   // 1 cm voxels — fine detail for flat surfaces
-            setting.max_correspondence_distance = 0.05;   // 5 cm — very tight, errors are mm-scale
-            setting.num_threads                 = 1;
-            setting.max_iterations              = 50;     // more iterations to converge fully
-            setting.rotation_eps                = 0.01 * M_PI / 180.0;  // 0.01° convergence
-            setting.translation_eps             = 1e-4;   // 0.1 mm convergence
-
-            auto target = toEigenPts(localMap_);
-            auto source = toEigenPts(rev);
-
-            auto result = small_gicp::align(
-                target, source, Eigen::Isometry3d::Identity(), setting);
-
-            if (result.converged)
-            {
-                glm::mat4 T = isoToGLM(result.T_target_source);
-
-                // Sanity check: the motor only moved ~0.6° between revolutions,
-                // so real corrections should be small.  Reject anything that
-                // moves points more than 5 cm or rotates more than 2°.
-                glm::vec3 translation(T[3][0], T[3][1], T[3][2]);
-                float transMag = glm::length(translation);
-
-                // Rotation angle from the trace of the 3×3 block:
-                // angle = acos((trace(R) - 1) / 2)
-                float trace = T[0][0] + T[1][1] + T[2][2];
-                float rotAngle = acosf(glm::clamp((trace - 1.f) / 2.f, -1.f, 1.f));
-                float rotDeg   = rotAngle * 180.f / (float)M_PI;
-
-                if (transMag < 0.05f && rotDeg < 2.0f)
-                {
-                    // Correct this revolution's points for the local map
-                    for (auto& pt : rev)
-                        pt = glm::vec3(T * glm::vec4(pt, 1.f));
-
-                    lidar_->setScanCorrection(T);
-
-                    printf("GICP OK  err=%.4f  inliers=%zu  iter=%zu  t=%.4fm  r=%.3fdeg\n",
-                           result.error, result.num_inliers, result.iterations,
-                           transMag, rotDeg);
-                }
-                else
-                {
-                    printf("GICP REJECTED  t=%.3fm  r=%.2fdeg (too large)\n",
-                           transMag, rotDeg);
-                }
-            }
-            else
-            {
-                printf("GICP did not converge\n");
-            }
-        }
-
-        // Add the (now corrected) revolution to the local map
-        localMapRevSizes_.push_back((int)rev.size());
-        localMap_.insert(localMap_.end(), rev.begin(), rev.end());
-
-        // Trim oldest revolutions to keep the map at N revolutions
-        while ((int)localMapRevSizes_.size() > LOCAL_MAP_MAX_REVS)
-        {
-            int oldest = localMapRevSizes_.front();
-            localMapRevSizes_.pop_front();
-            localMap_.erase(localMap_.begin(), localMap_.begin() + oldest);
-        }
-    }
-}
 
 // ── LiDAR point cloud ─────────────────────────────────────────────────────────
 
@@ -709,17 +598,44 @@ void Scene::draw(int width, int height)
                     box.draw(*unlitShader_);
     }
 
-    // LiDAR point cloud — GPU ring buffer, one draw call
+    // LiDAR point cloud — GPU ring buffer
     if (gpuTotalPts_ > 0) {
         glEnable(GL_PROGRAM_POINT_SIZE);
+        glBindVertexArray(pointCloudVAO_);
+
+        // ── Pass A: Gaussian splat underlay (drawn first, behind solid points) ──
+        if (splatEnabled_) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE);   // additive: dense areas glow brighter
+            glDepthMask(GL_FALSE);               // don't write depth — splats are soft
+
+            splatShader_->use();
+            splatShader_->setMat4("view",            view);
+            splatShader_->setMat4("projection",      proj);
+            splatShader_->setFloat("splatSize",        splatSize_);
+            splatShader_->setFloat("maxDist",          pointMaxDist_);
+            splatShader_->setFloat("splatSigma",       splatSigma_);
+            splatShader_->setFloat("splatBrightness",  splatBrightness_);
+            splatShader_->setFloat("splatAspect",      splatAspect_);
+            splatShader_->setVec3 ("origin",           camPos_);
+            splatShader_->setInt  ("splatDecimate",    std::max(1, splatDecimate_));
+            glDrawArrays(GL_POINTS, 0, gpuTotalPts_); // all points, shader skips non-selected
+
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+        }
+
+        // ── Pass B: Solid coloured points on top ─────────────────────────────
         pointCloudShader_->use();
         pointCloudShader_->setMat4("view",       view);
         pointCloudShader_->setMat4("projection", proj);
-        pointCloudShader_->setFloat("pointSize", pointSize_);
-        pointCloudShader_->setFloat("maxDist",   pointMaxDist_);
-        pointCloudShader_->setVec3("origin",     camPos_);
-        glBindVertexArray(pointCloudVAO_);
+        pointCloudShader_->setFloat("pointSize",  pointSize_);
+        pointCloudShader_->setFloat("maxDist",    pointMaxDist_);
+        pointCloudShader_->setVec3 ("origin",     camPos_);
+        pointCloudShader_->setFloat("heightMin",  heightMin_);
+        pointCloudShader_->setFloat("heightMax",  heightMax_);
         glDrawArrays(GL_POINTS, 0, gpuTotalPts_);
+
         glBindVertexArray(0);
         glDisable(GL_PROGRAM_POINT_SIZE);
     }

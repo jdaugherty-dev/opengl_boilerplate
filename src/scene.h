@@ -46,9 +46,19 @@ public:
     int  gpuPointMax()    const { return maxGpuPoints; }
 
     // Point cloud appearance (exposed for ImGui)
-    float& pointSize()    { return pointSize_; }
-    float& pointMaxDist() { return pointMaxDist_; }
-    float* bgColor()      { return &bgColor_.x; }  // float[3] for ImGui
+    float& pointSize()        { return pointSize_; }
+    float& pointMaxDist()     { return pointMaxDist_; }
+    float* bgColor()          { return &bgColor_.x; }  // float[3] for ImGui
+
+    // Gaussian splat layer
+    bool&  splatEnabled()     { return splatEnabled_; }
+    float& splatSize()        { return splatSize_; }
+    float& splatSigma()       { return splatSigma_; }
+    float& splatBrightness()  { return splatBrightness_; }
+    float& splatAspect()      { return splatAspect_; }
+    int&   splatDecimate()    { return splatDecimate_; }
+    float& heightMin()        { return heightMin_; }
+    float& heightMax()        { return heightMax_; }
 
     // Thread-safe camera position read
     glm::vec3 getCameraPosition();
@@ -98,9 +108,21 @@ private:
     std::vector<CollisionBox> lightBoxes_;      // kinematic, one per light
     std::vector<CollisionBox> chamberWalls_;    // 6 static slabs
     // Point cloud appearance
-    float pointSize_    = 2.f;
+    float pointSize_    = 0.5f;
     float pointMaxDist_ = 30.f;
     glm::vec3 bgColor_  = {0.08f, 0.08f, 0.12f};
+
+    // Gaussian splat layer
+    bool  splatEnabled_    = true;
+    float splatSize_       = 6.f;
+    float splatSigma_      = 2.5f;
+    float splatBrightness_ = 0.025f;
+    float splatAspect_     = 3.f;   // elongation along scan direction
+    int   splatDecimate_   = 5;
+
+    // Height shading for solid points
+    float heightMin_ = 8.f;    // Z below this = darkest
+    float heightMax_ = 15.f;   // Z above this = brightest
 
     // GPU ring buffer — private state, size controlled via resizePointCloud()
     int maxGpuPoints  = 5'000'000;
@@ -111,14 +133,6 @@ private:
     std::unique_ptr<LidarSystem> lidar_;
     void updateLidarPoints();
 
-    // Scan-to-scan registration (GICP via small_gicp)
-    // localMap_ holds corrected points from the last N VLP-16 revolutions.
-    // Each new revolution is aligned against this dense reference from scratch
-    // (not composed cumulatively), so errors don't compound.
-    std::vector<glm::vec3> localMap_;
-    std::deque<int>        localMapRevSizes_;   // size of each revolution in localMap_
-    static constexpr int   LOCAL_MAP_MAX_REVS = 30;
-    void updateScanRegistration();
 	
     // Ability system
     std::vector<std::unique_ptr<AbilityBase>> abilities_;
@@ -157,6 +171,7 @@ private:
     std::unique_ptr<Shader> lightingShader_; // Lighting pass
     std::unique_ptr<Shader> unlitShader_;    // Forward unlit pass
     std::unique_ptr<Shader> pointCloudShader_;
+    std::unique_ptr<Shader> splatShader_;    // Gaussian splat underlay
 
     // Point cloud GL objects
     unsigned int pointCloudVAO_ = 0;

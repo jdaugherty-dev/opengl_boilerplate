@@ -76,21 +76,6 @@ bool LidarSystem::pollNewFrame()
     return newFrameFlag_.exchange(false);
 }
 
-std::vector<LidarSystem::Revolution> LidarSystem::drainRevolutions()
-{
-    std::lock_guard<std::mutex> lk(revMutex_);
-    std::vector<Revolution> result(
-        std::make_move_iterator(revolutions_.begin()),
-        std::make_move_iterator(revolutions_.end()));
-    revolutions_.clear();
-    return result;
-}
-
-void LidarSystem::setScanCorrection(const glm::mat4& T)
-{
-    std::lock_guard<std::mutex> lk(scanCorrectionMutex_);
-    scanCorrection_ = T;
-}
 
 std::vector<LidarSystem::Frame> LidarSystem::drainFrames()
 {
@@ -138,10 +123,6 @@ std::vector<LidarSystem::LidarPoint> LidarSystem::decodeModifiedPacket(const uin
                 dist_m * cosf(el_rad) * cosf(az_rad),
                 dist_m * sinf(el_rad)
             );
-
-			float motor_rad = ((float)motor_angle)/((float)(1<<14));
-			float motor_deg = motor_rad*180.f/M_PI;
-			printf("%f\n", motor_deg);
 
             lp.motor_angle  = motor_angle;
             lp.azimuth_cdeg = az_raw;
@@ -195,16 +176,6 @@ static const glm::quat lidar_link_quat =
 //   12 blocks × 103 bytes: [0xFF 0xEE][azimuth LE 2B][motor_angle LE 3B][32 channels × 3B]
 //   Footer at byte 1236:   [timestamp LE 4B][return_mode 1B][model_id 1B]
 
-void LidarSystem::commitRevolution()
-{
-    if (revPending_.empty()) return;
-    std::lock_guard<std::mutex> lk(revMutex_);
-    revolutions_.push_back(std::move(revPending_));
-    if ((int)revolutions_.size() > 5)
-        revolutions_.pop_front();
-    revPending_.clear();
-}
-
 void LidarSystem::receivePacket(const uint8_t* data, size_t /*len*/)
 {
     // Footer timestamp (µs since top of hour)
@@ -213,13 +184,6 @@ void LidarSystem::receivePacket(const uint8_t* data, size_t /*len*/)
                 | static_cast<uint32_t>(data[1238]) << 16
                 | static_cast<uint32_t>(data[1239]) << 24;
     latestTimestamp_ = ts;
-
-    // Snapshot the scan correction once per packet (one lock instead of one per point)
-    glm::mat4 correction;
-    {
-        std::lock_guard<std::mutex> lk(scanCorrectionMutex_);
-        correction = scanCorrection_;
-    }
 
     for (int b = 0; b < 12; ++b)
     {
@@ -230,67 +194,49 @@ void LidarSystem::receivePacket(const uint8_t* data, size_t /*len*/)
         float    azimuth_block = static_cast<float>(az_raw);
         float    az_rad        = (az_raw / 100.f) * static_cast<float>(M_PI) / 180.f;
 
-        // Revolution boundary: the VLP-16 azimuth counts 0→35999 centidegrees per spin.
-        // When it wraps back toward 0, one full revolution is complete.
-        // We package those points as a Revolution for the GICP aligner in scene.cpp.
-        if (lastAzimuth_ > 18000.f && azimuth_block < lastAzimuth_)
-            commitRevolution();
+        uint32_t raw = 0;
+        raw  = (uint32_t)(block[4]);
+        raw |= (uint32_t)(block[5]) << 8;
+        raw |= (uint32_t)(block[6]) << 16;
+        int32_t motor_angle = (raw & 0x800000) ? (int32_t)(raw | 0xFF000000) : (int32_t)raw;
 
-		uint32_t raw = 0;
-		raw = (uint32_t)(block[4]);
-		raw |= (((uint32_t)(block[5])) << 8);
-		raw |= (((uint32_t)(block[6])) << 16);
-		int32_t motor_angle;
-		if(raw & 0x800000)	//sign extend
-		{
-			motor_angle = raw | 0xFF000000;
-		}
-		else
-		{
-			motor_angle = raw;
-		}	
-		float motor_rad = ((float)motor_angle)/((float)(1<<14));
-		// float motor_deg = motor_rad*180.f/M_PI;
-		// glm::quat R = glm::angleAxis(motor_rad, glm::vec3(0,0,1)) * lidar_link_quat;
-		glm::mat3 R = glm::mat3(glm::rotate(glm::mat4(1.f), motor_rad, {0,0,1})) * 
-					lidar_link_rot*
-					(glm::mat3(glm::rotate(glm::mat4(1.f), zadjust, {0,0,1})));
-		// R = R * glm::mat3(glm::rotate(glm::mat4(1.f), zadjust, {0,0,1}));
+        float motor_rad = ((float)motor_angle) / ((float)(1 << 14));
 
+        // EMA smoothing on the motor angle to reduce block-to-block jitter
+        // that causes visible steps between scan lines.
+        // alpha=0: no smoothing (raw);  alpha→1: very smooth but lags.
+        smoothedMotorRad_ = motorEmaAlpha * smoothedMotorRad_
+                          + (1.f - motorEmaAlpha) * motor_rad;
 
-		// printf("%f\n", motor_deg);
+        glm::mat3 R = glm::mat3(glm::rotate(glm::mat4(1.f), smoothedMotorRad_, {0,0,1}))
+                    * lidar_link_rot
+                    * glm::mat3(glm::rotate(glm::mat4(1.f), zadjust, {0,0,1}));
 
         for (int ch = 0; ch < 32; ++ch)
         {
             int            laser_id = ch % 16;
-            const uint8_t* chan     = block + 7 + ch * 3;  // skip 3 motor_angle bytes
+            const uint8_t* chan     = block + 7 + ch * 3;
             uint16_t dist_raw = static_cast<uint16_t>(chan[0] | (chan[1] << 8));
             if (dist_raw == 0) continue;
 
             float dist_m = dist_raw * 0.01f;
             float el_rad = VERT_ANGLES[laser_id] * static_cast<float>(M_PI) / 180.f;
 
-			glm::vec3 point_lidar = glm::vec3(
+            glm::vec3 point_lidar(
                 dist_m * cosf(el_rad) * sinf(az_rad),
                 dist_m * cosf(el_rad) * cosf(az_rad),
                 dist_m * sinf(el_rad)
             );
 
-			glm::vec3 point_base = R*point_lidar;
-			point_base.z += 10.f;
-
-            // Display gets corrected points (correction is identity until first GICP)
-            glm::vec3 display_pt = glm::vec3(correction * glm::vec4(point_base, 1.f));
-            pending_.push_back(display_pt);
-            // GICP gets raw uncorrected points — scene.cpp aligns these to the
-            // corrected local map from scratch each revolution, so errors never compound.
-            revPending_.push_back(point_base);
+            glm::vec3 point_base = R * point_lidar;
+            point_base.z += 10.f;
+            pending_.push_back(point_base);
         }
 
         lastAzimuth_ = azimuth_block;
     }
 
-    // Commit every packet for minimum latency — ~380 points every ~1.3 ms
+    // Commit every packet for minimum latency
     commitPending();
 }
 
