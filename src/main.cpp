@@ -282,6 +282,20 @@ int main()
         ImGui::SetNextWindowSize({250.f, 0.f},              ImGuiCond_FirstUseEver);
         ImGui::Begin("LiDAR");
 
+        if (scene.isRecording())
+        {
+            ImGui::TextColored({1.f, 0.3f, 0.3f, 1.f}, "● RECORDING  %zu pts",
+                               scene.recordingPointCount());
+            if (ImGui::Button("Stop Recording"))
+                scene.stopRecording();
+        }
+        else
+        {
+            if (ImGui::Button("Start Recording"))
+                scene.startRecording();
+        }
+        ImGui::Separator();
+
         LidarSystem& lidar   = scene.getLidar();
         bool         connected = lidar.isConnected();
 
@@ -314,6 +328,41 @@ int main()
 			ImGui::InputFloat("Belt Ratio", &lidar.motor_gear_ratio, 0.f, 0.f, "%.9f",0);
 			ImGui::InputFloat("TiltCorrection", &lidar.zadjust, 0, 0, "%.9f", 0);
 		}
+
+        // ── Gear ratio self-calibration ───────────────────────────────────────
+        ImGui::Separator();
+        ImGui::Text("Gear Ratio Calibration");
+        {
+            auto cs = lidar.calibState();
+            using CS = LidarSystem::CalibState;
+
+            if (cs == CS::IDLE || cs == CS::DONE)
+            {
+                if (ImGui::Button("Start##calib"))
+                    scene.startGearCalibration();
+            }
+
+            if (cs == CS::WAIT_WRAP)
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled("waiting for rev boundary...");
+            }
+            else if (cs == CS::PROFILE1 || cs == CS::PROFILE2)
+            {
+                int  prog = scene.gearCalibProgress();
+                int  rev  = (cs == CS::PROFILE2) ? 2 : 1;
+                char lbl[32]; snprintf(lbl, sizeof(lbl), "Rev %d/2", rev);
+                ImGui::ProgressBar(prog / 100.f, {-1, 0}, lbl);
+            }
+            else if (cs == CS::DONE)
+            {
+                float suggested = scene.gearCalibResult();
+                ImGui::SameLine();
+                ImGui::Text("Suggested: %.9f", suggested);
+                if (ImGui::Button("Apply##calib"))
+                    lidar.motor_gear_ratio = suggested;
+            }
+        }
         {
             static int gpuPtsBuf = scene.gpuPointMax();
             ImGui::SetNextItemWidth(160.f);

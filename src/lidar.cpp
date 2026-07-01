@@ -231,13 +231,108 @@ void LidarSystem::receivePacket(const uint8_t* data, size_t /*len*/)
             glm::vec3 point_base = R * point_lidar;
             point_base.z += 10.f;
             pending_.push_back(point_base);
+
+            // ── Calibration profile accumulation ─────────────────────────────
+            CalibState cs = calibState_.load(std::memory_order_relaxed);
+            if (cs == CalibState::PROFILE1 || cs == CalibState::PROFILE2)
+            {
+                // Bin by estimated LiDAR plate angle [−π, π) → [0, CALIB_BINS)
+                float t   = (motor_rad + (float)M_PI) / (2.f * (float)M_PI);
+                int   bin = std::clamp((int)(t * CALIB_BINS), 0, CALIB_BINS - 1);
+                float hr  = hypotf(point_base.x, point_base.y); // dist from motor axis
+                std::lock_guard<std::mutex> lk(calibMutex_);
+                CalibProfile& prof = (cs == CalibState::PROFILE1) ? calibProf1_ : calibProf2_;
+                prof.sumRange[bin] += hr;
+                prof.count[bin]++;
+            }
         }
+
+        // ── Revolution detection (LiDAR plate wrap) ───────────────────────────
+        if (motorRadInit_)
+        {
+            float delta = motor_rad - lastMotorRad_;
+            if (delta > (float)M_PI || delta < -(float)M_PI)
+            {
+                // Completed one estimated LiDAR plate revolution
+                CalibState cs = calibState_.load(std::memory_order_relaxed);
+                switch (cs)
+                {
+                case CalibState::WAIT_WRAP:
+                    { std::lock_guard<std::mutex> lk(calibMutex_); calibProf1_.clear(); }
+                    calibState_.store(CalibState::PROFILE1, std::memory_order_relaxed);
+                    break;
+                case CalibState::PROFILE1:
+                    { std::lock_guard<std::mutex> lk(calibMutex_); calibProf2_.clear(); }
+                    calibState_.store(CalibState::PROFILE2, std::memory_order_relaxed);
+                    break;
+                case CalibState::PROFILE2:
+                    runCrossCorr();
+                    calibState_.store(CalibState::DONE, std::memory_order_relaxed);
+                    break;
+                default: break;
+                }
+            }
+        }
+        lastMotorRad_ = motor_rad;
+        motorRadInit_ = true;
 
         lastAzimuth_ = azimuth_block;
     }
 
     // Commit every packet for minimum latency
     commitPending();
+}
+
+void LidarSystem::startCalibration()
+{
+    std::lock_guard<std::mutex> lk(calibMutex_);
+    calibProf1_.clear();
+    calibProf2_.clear();
+    calibResult_    = 0.f;
+    calibRatioSnap_ = motor_gear_ratio;
+    motorRadInit_   = false;   // reset so first wrap isn't false-triggered
+    calibState_.store(CalibState::WAIT_WRAP, std::memory_order_relaxed);
+}
+
+int LidarSystem::calibProgress() const
+{
+    CalibState cs = calibState_.load(std::memory_order_relaxed);
+    if (cs == CalibState::IDLE || cs == CalibState::WAIT_WRAP) return 0;
+    if (cs == CalibState::DONE) return 100;
+
+    std::lock_guard<std::mutex> lk(calibMutex_);
+    const CalibProfile& p = (cs == CalibState::PROFILE1) ? calibProf1_ : calibProf2_;
+    int filled = p.filledBins();
+    int base   = (cs == CalibState::PROFILE2) ? 50 : 0;
+    return base + filled * 50 / CALIB_BINS;
+}
+
+void LidarSystem::runCrossCorr()
+{
+    // Cross-correlate the two revolution profiles to find the angular lag.
+    // Both profiles are binned by estimated LiDAR plate angle.
+    // A lag of L bins means the true gear ratio is:
+    //   true_ratio = estimated_ratio * (BINS - L) / BINS
+    std::lock_guard<std::mutex> lk(calibMutex_);
+
+    float bestCorr = -1e30f;
+    int   bestLag  = 0;
+
+    for (int lag = -CALIB_BINS / 2; lag < CALIB_BINS / 2; ++lag)
+    {
+        float corr = 0.f;
+        int   n    = 0;
+        for (int b = 0; b < CALIB_BINS; ++b)
+        {
+            float r1 = calibProf1_.mean(b);
+            float r2 = calibProf2_.mean((b + lag + CALIB_BINS) % CALIB_BINS);
+            if (r1 > 0.f && r2 > 0.f) { corr += r1 * r2; ++n; }
+        }
+        if (n > 0) corr /= (float)n;
+        if (corr > bestCorr) { bestCorr = corr; bestLag = lag; }
+    }
+
+    calibResult_ = calibRatioSnap_ * (float)(CALIB_BINS - bestLag) / (float)CALIB_BINS;
 }
 
 void LidarSystem::commitPending()

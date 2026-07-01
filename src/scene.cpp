@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "las_writer.h"
 #include "ability_beam.h"
 #include "ability_gravity.h"
 #include "ability_push.h"
@@ -13,6 +14,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cmath>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 #include <thread>
 
 
@@ -445,6 +450,36 @@ void Scene::update(float dt, GLFWwindow* window)
 }
 
 
+// ── LAS recording ────────────────────────────────────────────────────────────
+
+void Scene::startRecording()
+{
+    sessionPoints_.clear();
+    sessionPoints_.reserve(100000);
+    recording_ = true;
+#ifdef _WIN32
+    _mkdir("lidar_scans");
+#else
+    mkdir("lidar_scans", 0755);
+#endif
+    printf("Recording started\n");
+}
+
+void Scene::stopRecording()
+{
+    recording_ = false;
+    if (!sessionPoints_.empty())
+    {
+        char path[256];
+        snprintf(path, sizeof(path), "lidar_scans/session_%05d.las", sessionCount_++);
+        if (saveToLAS(sessionPoints_, path))
+            printf("Saved %zu points to %s\n", sessionPoints_.size(), path);
+        else
+            printf("Warning: failed to write %s\n", path);
+        sessionPoints_.clear();
+    }
+}
+
 // ── LiDAR point cloud ─────────────────────────────────────────────────────────
 
 void Scene::resizePointCloud(int newMax)
@@ -494,6 +529,12 @@ void Scene::updateLidarPoints()
         gpuTotalPts_  = std::min(gpuTotalPts_ + n, maxGpuPoints);
     }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    if (recording_)
+    {
+        for (const auto& frame : frames)
+            sessionPoints_.insert(sessionPoints_.end(), frame.begin(), frame.end());
+    }
 }
 
 // ── 3-pass deferred draw ──────────────────────────────────────────────────────

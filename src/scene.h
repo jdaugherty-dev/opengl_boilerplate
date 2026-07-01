@@ -69,6 +69,18 @@ public:
     void saveCameraToFile(const std::string& path);
     void loadCameraFromFile(const std::string& path);
 
+    // Gear ratio self-calibration
+    void  startGearCalibration()   { lidar_->startCalibration(); }
+    int   gearCalibProgress() const { return lidar_->calibProgress(); }
+    bool  gearCalibDone()     const { return lidar_->calibState() == LidarSystem::CalibState::DONE; }
+    float gearCalibResult()   const { return lidar_->calibSuggestedRatio(); }
+
+    // LAS recording
+    void   startRecording();
+    void   stopRecording();
+    bool   isRecording()          const { return recording_; }
+    size_t recordingPointCount()  const { return sessionPoints_.size(); }
+
 	std::vector<CollisionBox> floatingPillars_; // 5 static pillars
 	
     // Ability system
@@ -132,6 +144,11 @@ private:
     // LiDAR
     std::unique_ptr<LidarSystem> lidar_;
     void updateLidarPoints();
+
+    // LAS recording
+    bool                    recording_    = false;
+    std::vector<glm::vec3>  sessionPoints_;
+    int                     sessionCount_ = 0;
 
 	
     // Ability system

@@ -50,6 +50,18 @@ public:
     // Motor angle EMA smoothing — keep at 0; filtering is done in the frame shaper.
     float motorEmaAlpha = 0.0f;
 
+    // ── Gear ratio self-calibration ───────────────────────────────────────────
+    // Records range profiles over two consecutive LiDAR-plate revolutions, then
+    // cross-correlates them to find the angular offset caused by a wrong gear
+    // ratio.  Formula: true_ratio = current_ratio * (BINS - lag) / BINS
+    enum class CalibState : uint8_t { IDLE, WAIT_WRAP, PROFILE1, PROFILE2, DONE };
+    static constexpr int CALIB_BINS = 720;  // 0.5° per bin
+
+    void       startCalibration();
+    CalibState calibState()          const { return calibState_.load(); }
+    float      calibSuggestedRatio() const { return calibResult_; }
+    int        calibProgress()       const;   // 0–100
+
 private:
     TcsSocket           socket_      = TCS_SOCKET_INVALID;
     std::thread         recvThread_;
@@ -63,6 +75,29 @@ private:
     std::atomic<uint32_t> latestTimestamp_ = 0;
 
     float smoothedMotorRad_ = 0.f;   // EMA state for motor angle
+
+    // Calibration internals
+    struct CalibProfile {
+        float sumRange[CALIB_BINS]{};
+        int   count   [CALIB_BINS]{};
+        void  clear() { memset(sumRange, 0, sizeof(sumRange));
+                        memset(count,    0, sizeof(count)); }
+        float mean(int b) const { return count[b] > 0 ? sumRange[b] / count[b] : 0.f; }
+        int   filledBins() const {
+            int n = 0; for (int i = 0; i < CALIB_BINS; ++i) n += (count[i] > 0); return n;
+        }
+    };
+
+    std::atomic<CalibState> calibState_    { CalibState::IDLE };
+    float                   calibResult_   = 0.f;
+    float                   calibRatioSnap_= 0.f;  // gear ratio captured at calib start
+    float                   lastMotorRad_  = 0.f;
+    bool                    motorRadInit_  = false;
+    CalibProfile            calibProf1_;
+    CalibProfile            calibProf2_;
+    mutable std::mutex      calibMutex_;
+
+    void runCrossCorr();
 
     void recvLoop();
     void receivePacket(const uint8_t* data, size_t len);
